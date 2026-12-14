@@ -3,8 +3,8 @@
     Secure Boot Readiness Checker for Microsoft Secure Boot 2023 readiness assessment.
 
 .DESCRIPTION
-    Audits Secure Boot configuration, Microsoft KEK/DB 2023 certificates,
-    OEM Secure Boot keys, BitLocker status and firmware mode.
+    Audits Secure Boot configuration and distinct Microsoft 2023 certificates,
+    certificate inventories, BitLocker status and firmware mode.
 
     Supports console reporting, JSON export, CSV export, HTML reporting,
     and automation scenarios through exit codes.
@@ -40,7 +40,7 @@
     firmware, BitLocker, or operating system settings.
 
 .VERSION
-    2.0
+    2.1.0
 
 .AUTHOR
     Lijane Consulting
@@ -52,6 +52,8 @@
 [CmdletBinding()]
 param(
     [switch]$Detailed,
+    [switch]$RequireThirdPartyCA,
+    [switch]$RequireOptionRomCA,
     [switch]$ExportJson,
     [switch]$ExportCsv,
     [switch]$ExportHtml,
@@ -62,48 +64,116 @@ param(
 
 #region Functions
 
-function Get-AsciiString {
-    param([byte[]]$Bytes)
+# Read-only EFI_SIGNATURE_LIST parsing. Compatible with Windows PowerShell 5.1.
+function ConvertFrom-EfiSignatureList {
+    param([AllowNull()][AllowEmptyCollection()][byte[]]$Bytes)
 
+    $certificates = @()
+    $unknownTypes = @()
+    $entries = 0
+    $offset = 0L
     try {
-        return [System.Text.Encoding]::ASCII.GetString($Bytes)
+        while ($offset -lt $Bytes.Length) {
+            if (($Bytes.Length - $offset) -lt 28) { throw 'Truncated EFI signature list header.' }
+            $typeBytes = New-Object byte[] 16
+            [Array]::Copy($Bytes, $offset, $typeBytes, 0, 16)
+            $type = (New-Object Guid (,$typeBytes)).ToString()
+            $size = [long][BitConverter]::ToUInt32($Bytes, [int]$offset + 16)
+            $header = [long][BitConverter]::ToUInt32($Bytes, [int]$offset + 20)
+            $signature = [long][BitConverter]::ToUInt32($Bytes, [int]$offset + 24)
+            if ($size -lt 28 -or $size -gt ($Bytes.Length - $offset) -or
+                $header -gt ($size - 28) -or $signature -le 16 -or
+                (($size - 28 - $header) % $signature) -ne 0) {
+                throw 'Invalid EFI signature list bounds or entry size.'
+            }
+            $start = $offset + 28 + $header
+            for ($position = $start; $position -lt ($offset + $size); $position += $signature) {
+                $entries++
+                if ($type -eq 'a5c059a1-94e4-4aa7-87b5-ab155c2bf072') {
+                    $der = New-Object byte[] ($signature - 16)
+                    [Array]::Copy($Bytes, $position + 16, $der, 0, $der.Length)
+                    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (,$der)
+                    try {
+                        # Reject trailing data accepted by some X509 implementations.
+                        if ($cert.RawData.Length -ne $der.Length) { throw 'Trailing certificate data.' }
+                        $certificates += [pscustomobject]@{
+                            Subject = $cert.Subject
+                            Thumbprint = $cert.Thumbprint
+                        }
+                    }
+                    finally { $cert.Dispose() }
+                }
+                elseif ($type -eq 'c1c41626-504c-4092-aca9-41f936934328') {
+                    if ($signature -ne 48) { throw 'Invalid SHA256 signature size.' }
+                }
+                else { $unknownTypes += $type }
+            }
+            $offset += $size
+        }
+        [pscustomobject]@{ State = 'Parsed'; Certificates = $certificates; EntryCount = $entries
+            UnknownTypes = @($unknownTypes | Select-Object -Unique); Error = $null }
     }
     catch {
-        return ""
+        [pscustomobject]@{ State = 'Invalid'; Certificates = @(); EntryCount = 0
+            UnknownTypes = @(); Error = $_.Exception.Message }
     }
 }
 
-function Find-CertificateName {
-    param(
-        [string]$Content,
-        [string[]]$Patterns
-    )
-
-    foreach ($Pattern in $Patterns) {
-        if ($Content -match [regex]::Escape($Pattern)) {
-            return $Pattern
-        }
+function Get-SecureBootVariableEvidence {
+    param([string]$Name)
+    try {
+        $variable = Get-SecureBootUEFI -Name $Name -ErrorAction Stop
+        if ($null -eq $variable.Bytes) { throw 'Firmware returned no byte array.' }
+        $parsed = ConvertFrom-EfiSignatureList -Bytes $variable.Bytes
+        [pscustomobject]@{ Name = $Name; State = $parsed.State; Certificates = $parsed.Certificates
+            EntryCount = $parsed.EntryCount; UnknownTypes = $parsed.UnknownTypes
+            ByteCount = $variable.Bytes.Length; Error = $parsed.Error }
     }
-
-    return $null
+    catch {
+        [pscustomobject]@{ Name = $Name; State = 'Unreadable'; Certificates = @()
+            EntryCount = 0; UnknownTypes = @(); ByteCount = $null; Error = $_.Exception.Message }
+    }
 }
 
-function Find-AllCertificateNames {
-    param(
-        [string]$Content,
-        [string[]]$Patterns
-    )
-
-    $Found = @()
-
-    foreach ($Pattern in $Patterns) {
-        if ($Content -match [regex]::Escape($Pattern)) {
-            $Found += $Pattern
-        }
+function Get-CertificatePresence {
+    param($Evidence, [string]$Thumbprint)
+    if ($Evidence.State -ne 'Parsed') { return 'Unknown' }
+    if (@($Evidence.Certificates | Where-Object { $_.Thumbprint -eq $Thumbprint }).Count -gt 0) {
+        return 'Present'
     }
-
-    return $Found
+    # RSA keys or unrecognised formats cannot be ruled out as equivalent trust anchors.
+    if (@($Evidence.UnknownTypes).Count -gt 0) { return 'Unknown' }
+    return 'Absent'
 }
+
+function Convert-PresenceToNullableBoolean {
+    param([string]$State)
+    switch ($State) {
+        'Present' { return $true }
+        'Absent' { return $false }
+        default { return $null }
+    }
+}
+
+function Get-CertificateAssessment {
+    param($KEK, $DB, [bool]$RequireThirdPartyCA, [bool]$RequireOptionRomCA)
+    # Microsoft-published certificate thumbprints identify the DER certificate,
+    # never its issuer, ASCII substrings or a certificate with a copied CN.
+    $states = [ordered]@{
+        KEK2023 = Get-CertificatePresence $KEK '459AB6FB5E284D272D5E3E6ABC8ED663829D632B'
+        WindowsUEFICA2023 = Get-CertificatePresence $DB '45A0FA32604773C82433C3B7D59E7466B3AC0C67'
+        MicrosoftUEFICA2023 = Get-CertificatePresence $DB 'B5EEB4A6706048073F0ED296E7F580A790B59EAA'
+        OptionRomUEFICA2023 = Get-CertificatePresence $DB '3FB39E2B8BD183BF9E4594E72183CA60AFCD4277'
+    }
+    $required = @('KEK2023', 'WindowsUEFICA2023')
+    if ($RequireThirdPartyCA) { $required += 'MicrosoftUEFICA2023' }
+    if ($RequireOptionRomCA) { $required += 'OptionRomUEFICA2023' }
+    $missing = @($required | Where-Object { $states[$_] -eq 'Absent' })
+    $unknown = @($required | Where-Object { $states[$_] -eq 'Unknown' })
+    $status = if ($missing.Count) { 'ACTION REQUIRED' } elseif ($unknown.Count) { 'UNKNOWN' } else { 'READY' }
+    [pscustomobject]@{ States = $states; Required = $required; Missing = $missing; Unknown = $unknown; Status = $status }
+}
+
 
 function Get-AvailableUpdatesValue {
     $RegPath = "HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot"
@@ -138,59 +208,6 @@ function Get-BitLockerStatus {
     }
 }
 
-function Get-ReadinessRecommendation {
-    param(
-        [bool]$IsUEFI,
-        [bool]$SecureBootEnabled,
-        [bool]$HasKEK2023,
-        [bool]$HasDB2023,
-        [bool]$HasDBX
-    )
-
-    if (-not $IsUEFI) {
-        return "Legacy BIOS or unsupported platform. Exclude this device from Secure Boot 2023 remediation scope."
-    }
-
-    if (-not $SecureBootEnabled) {
-        return "Secure Boot is disabled. Review BIOS/UEFI configuration before deploying Secure Boot 2023 updates."
-    }
-
-    if (-not $HasKEK2023) {
-        return "Microsoft KEK 2023 is missing. Deploy Secure Boot 2023 update enablement."
-    }
-
-    if (-not $HasDB2023) {
-        return "Microsoft DB 2023 is missing. Device may require additional Secure Boot update steps."
-    }
-
-    if (-not $HasDBX) {
-        return "DBX appears empty or unreadable. Validate firmware and Secure Boot variable access."
-    }
-
-    return "No action required. Device is ready for Secure Boot 2026 requirements."
-}
-
-function Get-StatusFromScore {
-    param(
-        [bool]$IsUEFI,
-        [int]$Score
-    )
-
-    if (-not $IsUEFI) {
-        return "UNSUPPORTED"
-    }
-
-    if ($Score -ge 90) {
-        return "READY"
-    }
-
-    if ($Score -ge 60) {
-        return "READY WITH WARNING"
-    }
-
-    return "ACTION REQUIRED"
-}
-
 function Get-ExitCode {
     param([string]$Status)
 
@@ -199,6 +216,7 @@ function Get-ExitCode {
         "READY WITH WARNING" { return 1 }
         "ACTION REQUIRED" { return 2 }
         "UNSUPPORTED" { return 3 }
+        "UNKNOWN" { return 9 }
         default { return 9 }
     }
 }
@@ -229,7 +247,7 @@ function Write-ConsoleReport {
 
     Write-Host ""
     Write-Host "==================================================" -ForegroundColor Cyan
-    Write-Host " Secure Boot Readiness Checker v2.0" -ForegroundColor Cyan
+    Write-Host " Secure Boot Readiness Checker v2.1.0" -ForegroundColor Cyan
     Write-Host " Lijane Consulting" -ForegroundColor Cyan
     Write-Host "==================================================" -ForegroundColor Cyan
     Write-Host ""
@@ -245,8 +263,10 @@ function Write-ConsoleReport {
 
     Write-Host "Firmware Mode : $($Result.FirmwareMode)"
     Write-Host "Secure Boot   : $($Result.SecureBootEnabled)"
-    Write-Host "KEK 2023      : $($Result.KEK2023Present)"
-    Write-Host "DB 2023       : $($Result.DB2023Present)"
+    Write-Host "KEK 2023      : $($Result.KEK2023State)"
+    Write-Host "Windows CA 2023   : $($Result.WindowsUEFICA2023State)"
+    Write-Host "Third-party CA    : $($Result.MicrosoftUEFICA2023State) (Required: $($Result.RequireThirdPartyCA))"
+    Write-Host "Option ROM CA     : $($Result.OptionRomUEFICA2023State) (Required: $($Result.RequireOptionRomCA))"
     Write-Host "DBX Present   : $($Result.DBXPresent)"
     Write-Host ""
 
@@ -319,6 +339,11 @@ function Export-HtmlReport {
         default { "unknown" }
     }
 
+    $SafeResult = [ordered]@{}
+    foreach ($Property in $Result.PSObject.Properties) {
+        $SafeResult[$Property.Name] = [System.Net.WebUtility]::HtmlEncode([string]$Property.Value)
+    }
+    $Result = [pscustomobject]$SafeResult
     $HtmlContent = @"
 <!DOCTYPE html>
 <html>
@@ -377,8 +402,11 @@ body { font-family: Segoe UI, Arial; background:#f4f6f8; color:#1f2937; margin:0
     <div class="grid">
       <div class="label">Firmware Mode</div><div>$($Result.FirmwareMode)</div>
       <div class="label">Secure Boot Enabled</div><div>$($Result.SecureBootEnabled)</div>
-      <div class="label">KEK 2023 Present</div><div>$($Result.KEK2023Present)</div>
-      <div class="label">DB 2023 Present</div><div>$($Result.DB2023Present)</div>
+      <div class="label">KEK 2023</div><div>$($Result.KEK2023State)</div>
+      <div class="label">Windows UEFI CA 2023</div><div>$($Result.WindowsUEFICA2023State)</div>
+      <div class="label">Microsoft UEFI CA 2023</div><div>$($Result.MicrosoftUEFICA2023State) (Required: $($Result.RequireThirdPartyCA))</div>
+      <div class="label">Option ROM UEFI CA 2023</div><div>$($Result.OptionRomUEFICA2023State) (Required: $($Result.RequireOptionRomCA))</div>
+      <div class="label">DBX currency</div><div>$($Result.DBXCurrency)</div>
       <div class="label">DBX Present</div><div>$($Result.DBXPresent)</div>
       <div class="label">AvailableUpdates</div><div>$($Result.AvailableUpdates)</div>
       <div class="label">BitLocker</div><div>$($Result.BitLockerProtectionStatus)</div>
@@ -429,102 +457,43 @@ $OSBuild = $OS.BuildNumber
 
 #region Secure Boot Checks
 
-$IsUEFI = $false
-$FirmwareMode = "Legacy BIOS or unsupported"
-$SecureBootEnabled = $false
+# A cmdlet failure does not prove Legacy BIOS (access denied is common).
+$IsUEFI = $null
+$FirmwareMode = "Unknown"
+$SecureBootEnabled = $null
 $UnsupportedReason = $null
-
 try {
     $SecureBootEnabled = Confirm-SecureBootUEFI -ErrorAction Stop
     $IsUEFI = $true
     $FirmwareMode = "UEFI"
 }
-catch {
-    $UnsupportedReason = $_.Exception.Message
+catch { $UnsupportedReason = $_.Exception.Message }
+
+# Read each variable independently; a PK or DBX failure must not discard DB evidence.
+$Evidence = @{}
+foreach ($Name in @('PK', 'KEK', 'db', 'dbx')) {
+    $Evidence[$Name] = Get-SecureBootVariableEvidence -Name $Name
 }
-
-$HasKEK2023 = $false
-$HasDB2023 = $false
-$HasDBX = $false
-
-$DetectedKEK2023 = $null
-$DetectedDB2023 = $null
-$OEMPlatformKey = "Not detected"
-$OEMKeyExchangeKey = "Not detected"
-
-$AllDetectedKEK = @()
-$AllDetectedDB = @()
-
-$KEKAscii = ""
-$DBAscii = ""
-$PKAscii = ""
-$DBXBytesCount = 0
-
-$KEKPatterns = @(
-    "Microsoft Corporation KEK CA 2011",
-    "Microsoft Corporation KEK 2K CA 2023",
-    "Dell Inc. Key Exchange Key",
-    "Lenovo UEFI Secure Boot 2012 KEK",
-    "HP UEFI Secure Boot 2013 KEK key"
-)
-
-$DBPatterns = @(
-    "Microsoft Windows UEFI CA 2023",
-    "Windows UEFI CA 2023",
-    "Microsoft UEFI CA 2023",
-    "Microsoft Windows Production PCA 2011",
-    "Microsoft Corporation UEFI CA 2011"
-)
-
-$PKPatterns = @(
-    "Dell Inc. Platform Key",
-    "Lenovo Ltd.",
-    "HP UEFI Secure Boot 2013 KEK key",
-    "Hewlett-Packard"
-)
-
-$OEMKEKPatterns = @(
-    "Dell Inc. Key Exchange Key",
-    "Lenovo UEFI Secure Boot 2012 KEK",
-    "HP UEFI Secure Boot 2013 KEK key"
-)
-
-if ($IsUEFI) {
-    try {
-        $PK = Get-SecureBootUEFI PK -ErrorAction Stop
-        $KEK = Get-SecureBootUEFI KEK -ErrorAction Stop
-        $DB = Get-SecureBootUEFI db -ErrorAction Stop
-        $DBX = Get-SecureBootUEFI dbx -ErrorAction Stop
-
-        $PKAscii = Get-AsciiString -Bytes $PK.Bytes
-        $KEKAscii = Get-AsciiString -Bytes $KEK.Bytes
-        $DBAscii = Get-AsciiString -Bytes $DB.Bytes
-        $DBXBytesCount = $DBX.Bytes.Count
-
-        $DetectedKEK2023 = Find-CertificateName -Content $KEKAscii -Patterns @("Microsoft Corporation KEK 2K CA 2023")
-        $DetectedDB2023 = Find-CertificateName -Content $DBAscii -Patterns @(
-            "Microsoft Windows UEFI CA 2023",
-            "Windows UEFI CA 2023",
-            "Microsoft UEFI CA 2023"
-        )
-
-        $OEMPlatformKey = Find-CertificateName -Content $PKAscii -Patterns $PKPatterns
-        if (-not $OEMPlatformKey) { $OEMPlatformKey = "Not detected" }
-
-        $OEMKeyExchangeKey = Find-CertificateName -Content $KEKAscii -Patterns $OEMKEKPatterns
-        if (-not $OEMKeyExchangeKey) { $OEMKeyExchangeKey = "Not detected" }
-
-        $AllDetectedKEK = Find-AllCertificateNames -Content $KEKAscii -Patterns $KEKPatterns
-        $AllDetectedDB = Find-AllCertificateNames -Content $DBAscii -Patterns $DBPatterns
-
-        $HasKEK2023 = [bool]$DetectedKEK2023
-        $HasDB2023 = [bool]$DetectedDB2023
-        $HasDBX = ($DBXBytesCount -gt 0)
-    }
-    catch {
-        $UnsupportedReason = $_.Exception.Message
-    }
+$Assessment = Get-CertificateAssessment -KEK $Evidence.KEK -DB $Evidence.db `
+    -RequireThirdPartyCA:$RequireThirdPartyCA -RequireOptionRomCA:$RequireOptionRomCA
+$HasKEK2023 = Convert-PresenceToNullableBoolean $Assessment.States.KEK2023
+# Backward-compatible field now means Windows UEFI CA 2023 ONLY.
+$HasDB2023 = Convert-PresenceToNullableBoolean $Assessment.States.WindowsUEFICA2023
+$HasDBX = if ($Evidence.dbx.State -eq 'Parsed') { $Evidence.dbx.EntryCount -gt 0 } else { $null }
+$DBXBytesCount = $Evidence.dbx.ByteCount
+$DetectedKEK2023 = if ($HasKEK2023) { 'Microsoft Corporation KEK 2K CA 2023' } else { $null }
+$DetectedDB2023 = if ($HasDB2023) { 'Windows UEFI CA 2023' } else { $null }
+$AllDetectedKEK = @($Evidence.KEK.Certificates | ForEach-Object { $_.Subject })
+$AllDetectedDB = @($Evidence.db.Certificates | ForEach-Object { $_.Subject })
+# Inventory only: OEM ownership is not inferred from a substring.
+$OEMPlatformKey = (@($Evidence.PK.Certificates | ForEach-Object { $_.Subject }) -join ' | ')
+$OEMKeyExchangeKey = 'Not assessed; see KEK certificate inventory'
+$Errors = @()
+if ($UnsupportedReason) { $Errors += "SecureBoot: $UnsupportedReason" }
+foreach ($Name in @('PK', 'KEK', 'db', 'dbx')) {
+    if ($Evidence[$Name].Error) { $Errors += "${Name}: $($Evidence[$Name].Error)" }
 }
+$UnsupportedReason = $Errors -join ' | '
 
 #endregion
 
@@ -537,28 +506,51 @@ $BitLocker = Get-BitLockerStatus
 
 #region Scoring
 
+# The score is descriptive. Mandatory evidence gates the status independently.
 $Score = 0
-
 if ($IsUEFI) { $Score += 20 }
 if ($SecureBootEnabled) { $Score += 20 }
 if ($HasKEK2023) { $Score += 20 }
 if ($HasDB2023) { $Score += 20 }
 if ($HasDBX) { $Score += 20 }
-
-$Status = Get-StatusFromScore -IsUEFI $IsUEFI -Score $Score
-
-$Recommendation = Get-ReadinessRecommendation `
-    -IsUEFI $IsUEFI `
-    -SecureBootEnabled $SecureBootEnabled `
-    -HasKEK2023 $HasKEK2023 `
-    -HasDB2023 $HasDB2023 `
-    -HasDBX $HasDBX
+$Status = $Assessment.Status
+if ($SecureBootEnabled -eq $false) { $Status = 'ACTION REQUIRED' }
+elseif ($null -eq $SecureBootEnabled -and $Status -ne 'ACTION REQUIRED') { $Status = 'UNKNOWN' }
+if ($Status -eq 'READY' -and $HasDBX -ne $true) { $Status = 'READY WITH WARNING' }
+$Recommendation = switch ($Status) {
+    'ACTION REQUIRED' { "Review Secure Boot configuration and missing required certificates: $($Assessment.Missing -join ', ')." }
+    'UNKNOWN' { "Required checks could not be verified. Review privileges, firmware access and parsing errors. Unknown: $($Assessment.Unknown -join ', ')." }
+    default { 'Required certificate presence verified. Boot manager migration and DBX currency are not assessed.' }
+}
 
 #endregion
 
 #region Result Object
 
 $Result = [PSCustomObject]@{
+    SchemaVersion                = '2.1.0'
+    AssessmentScope              = 'Certificate presence; not full transition compliance'
+    KEK2023State                 = $Assessment.States.KEK2023
+    WindowsUEFICA2023State        = $Assessment.States.WindowsUEFICA2023
+    MicrosoftUEFICA2023State      = $Assessment.States.MicrosoftUEFICA2023
+    OptionRomUEFICA2023State      = $Assessment.States.OptionRomUEFICA2023
+    WindowsUEFICA2023Present      = $HasDB2023
+    MicrosoftUEFICA2023Present    = Convert-PresenceToNullableBoolean $Assessment.States.MicrosoftUEFICA2023
+    OptionRomUEFICA2023Present    = Convert-PresenceToNullableBoolean $Assessment.States.OptionRomUEFICA2023
+    RequireThirdPartyCA           = [bool]$RequireThirdPartyCA
+    RequireOptionRomCA            = [bool]$RequireOptionRomCA
+    RequiredCertificates         = $Assessment.Required -join ' | '
+    MissingCertificates          = $Assessment.Missing -join ' | '
+    UnknownCertificates          = $Assessment.Unknown -join ' | '
+    PKReadState                  = $Evidence.PK.State
+    KEKReadState                 = $Evidence.KEK.State
+    DBReadState                  = $Evidence.db.State
+    DBXReadState                 = $Evidence.dbx.State
+    PKReadError                  = $Evidence.PK.Error
+    KEKReadError                 = $Evidence.KEK.Error
+    DBReadError                  = $Evidence.db.Error
+    DBXReadError                 = $Evidence.dbx.Error
+    DBXCurrency                  = 'Not assessed'
     ComputerName                 = $env:COMPUTERNAME
     Manufacturer                 = $Manufacturer
     Model                        = $Model
@@ -578,8 +570,8 @@ $Result = [PSCustomObject]@{
     OEMKeyExchangeKey            = $OEMKeyExchangeKey
     DetectedKEK2023              = $DetectedKEK2023
     DetectedDB2023               = $DetectedDB2023
-    AllDetectedKEK               = Convert-ArrayToDisplayString -Values $AllDetectedKEK
-    AllDetectedDB                = Convert-ArrayToDisplayString -Values $AllDetectedDB
+    AllDetectedKEK               = if ($Evidence.KEK.State -eq 'Parsed') { Convert-ArrayToDisplayString -Values $AllDetectedKEK } else { 'Not verified' }
+    AllDetectedDB                = if ($Evidence.db.State -eq 'Parsed') { Convert-ArrayToDisplayString -Values $AllDetectedDB } else { 'Not verified' }
     DBXBytesCount                = $DBXBytesCount
 
     AvailableUpdates             = $AvailableUpdates
@@ -637,7 +629,7 @@ if ($ExportHtml) {
 $ExitCode = Get-ExitCode -Status $Result.Status
 
 if ($Quiet) {
-    Write-Output "$($Result.Status);Score=$($Result.Score);KEK2023=$($Result.KEK2023Present);DB2023=$($Result.DB2023Present);DBX=$($Result.DBXPresent)"
+    Write-Output "$($Result.Status);Score=$($Result.Score);KEK2023=$($Result.KEK2023Present);DB2023=$($Result.DB2023Present);DBX=$($Result.DBXPresent);WindowsCA=$($Result.WindowsUEFICA2023State);ThirdPartyCA=$($Result.MicrosoftUEFICA2023State);OptionRomCA=$($Result.OptionRomUEFICA2023State)"
     exit $ExitCode
 }
 
